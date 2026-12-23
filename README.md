@@ -11,8 +11,10 @@ Needs a console that runs unsigned code, on kernel 17489 to 17559, with USB 2.0 
 17559: Xbox Live works, at about 200 Mbit/s down. Over FTP, 180 Mbit/s to the console and
 155 from it. The built-in port is limited to 100.
 
-**Known problem:** the console can freeze, possibly when the adapter is plugged in without a
-network cable. Being investigated. Keep the cable in the adapter, or unplug the adapter.
+**Possible freeze:** with an earlier version (`bcf792b`) the console froze once while the adapter
+was plugged in without a network cable. The likely reasons have been addressed, and three starts
+in that setup went well since, but the cause was never confirmed. If it happens to you, please
+open an issue with the newest log.
 
 ## Install
 

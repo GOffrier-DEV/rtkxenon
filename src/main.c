@@ -42,24 +42,33 @@ static void notify(const WCHAR *text) { g_toast = text; }
 #define WAIT_IDLE 100
 #define WAIT_LINK 20            /* a link is expected soon */
 #define WAIT_BOOT 10            /* for the event above */
+#define URGENT_MS 15000
 
 static HANDLE g_thread;         /* the worker's kernel object */
 static DWORD g_started;         /* when the chip was last started or lost its link */
 
 /* System threads normally have priorities 2 to 9, which the kernel runs only for about 1 ms
- * after each vertical blank: a wait then costs up to 16 ms. While there is no link we run
- * at a game's highest priority instead, like the kernel's own file system threads. The
- * worker nearly always waits for the chip, so it takes little time from others. With a link,
- * that 1 ms is plenty, and games are not interrupted. */
-static void set_urgent(BOOL on)
+ * after each vertical blank: a wait then costs up to 16 ms. So there are two reasons to run
+ * at a game's highest priority, like the kernel's own file system threads:
+ * - urgent: a link is being set up. Always for a limited time, since other system threads
+ *   share this priority and hardware thread.
+ * - holding: we are about to take a lock of the system, for files or modules. If we were
+ *   suspended with it, everyone else who needs it would wait for us. */
+static BOOL g_urgent, g_holding;
+
+static void update_priority(void)
 {
     static BOOL now;
+    BOOL on = g_urgent || g_holding;
     if (now == on) return;
     now = on;
     if (on) KeSetPriorityClassThread(g_thread, TRUE);       /* 10 to 17 */
     KeSetBasePriorityThread(g_thread, on ? 16 : 0);         /* 16 = the highest of these */
     if (!on) KeSetPriorityClassThread(g_thread, FALSE);
 }
+
+static void set_urgent(BOOL on)  { g_urgent = on; update_priority(); }
+static void set_holding(BOOL on) { g_holding = on; update_priority(); }
 
 /* TRUE at most once every ms milliseconds, however often the worker wakes up. */
 static BOOL due(DWORD *next, DWORD ms)
@@ -225,10 +234,11 @@ static DWORD WINAPI worker(void *arg)
     BOOL log_open = FALSE;
     int tries = 0, io_tries = 0, resets = 0;
     DWORD loaded = GetTickCount(), wait = 0;
-    DWORD next_tick = loaded, next_minute = loaded + 60000, next_log = loaded + 10000, next_load = loaded;
+    DWORD next_tick = loaded, next_minute = loaded + 60000, next_log = loaded + 60000, next_load = loaded;
     (void)arg;
 
     set_urgent(TRUE);
+    log_holding = set_holding;
 
     log_thread("rtkxenon, kernel %u", build);
     if (build < 17489 || build > 17559) return quit("untested kernel, doing nothing");
@@ -237,12 +247,17 @@ static DWORD WINAPI worker(void *arg)
     for (;;) {
         u8 mac[6];
         DWORD age;
-        BOOL tick, attached;
+        BOOL tick, attached, expecting, starting;
         usb_wait(wait);
         age = GetTickCount() - loaded;
         if (!log_open && age >= LOG_MS) { log_open = TRUE; log_release(); }
         log_drain();
-        if (age >= TOAST_MS && g_toast) { show(g_toast); g_toast = NULL; }
+        if (age >= TOAST_MS && g_toast) {
+            set_holding(TRUE);          /* looks up a module */
+            show(g_toast);
+            set_holding(FALSE);
+            g_toast = NULL;
+        }
         if (usb_too_slow()) notify(L"USB Ethernet: connected too slowly, please replug it");
 
         /* Adapters that were connected before we registered. Not before the event: the
@@ -255,10 +270,14 @@ static DWORD WINAPI worker(void *arg)
             }
         }
 
-        set_urgent(!scanned || (usb_present() && !usb_gone() &&
-                   (!running || !nic_link_up() || usb_io_failed() || !usb_regs_ok())));
-        wait = !scanned ? WAIT_BOOT :
-               running && !nic_link_up() && GetTickCount() - g_started < 15000 ? WAIT_LINK : WAIT_IDLE;
+        /* A link is expected for a while after a start or after losing it. Without a cable
+         * it never comes, so after that there is no hurry. */
+        expecting = running && !nic_link_up() && GetTickCount() - g_started < URGENT_MS;
+        starting = usb_present() && !usb_gone() && !running && tries <= MAX_TRIES;
+        /* Restarting transfers is limited too, by MAX_TRIES. */
+        set_urgent(!scanned || starting || expecting ||
+                   (usb_present() && !usb_gone() && nic_link_up() && usb_io_failed()));
+        wait = !scanned ? WAIT_BOOT : expecting ? WAIT_LINK : WAIT_IDLE;
 
         if (usb_gone()) {
             running = FALSE;
@@ -288,6 +307,7 @@ static DWORD WINAPI worker(void *arg)
         if (!running) {
             BOOL supported = TRUE;
             if (tries > MAX_TRIES) continue;                    /* given up until it is replugged */
+            set_urgent(TRUE);
             nic_set_link(0);
             if (!fresh) stop_packets();
             /* After a failure the PHY is set up again too, link or not. */
@@ -317,14 +337,14 @@ static DWORD WINAPI worker(void *arg)
                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
         }
         tick = due(&next_tick, 500);
-        if (tick || !nic_link_up()) poll_link(attached);
+        if (tick || expecting) poll_link(attached);
         if (nic_link_up() && usb_regs_ok() && due(&next_load, 100)) watch_load();
         if (tick) {
             usb_tick();
             if (nic_need_announce()) usb_request(REQ_LINK);
         }
         if (due(&next_minute, 60000)) tries = io_tries = resets = 0;    /* working for a while */
-        if (due(&next_log, 10000)) log_counters();
+        if (due(&next_log, 60000)) log_counters();
 #ifdef BENCH
         {
             static DWORD up_since;      /* a minute with a link, so signing in is over */

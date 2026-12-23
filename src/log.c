@@ -72,6 +72,7 @@ static void close_file(void)
 {
     if (g_file) NtClose(g_file);
     g_file = NULL;
+    if (log_holding) log_holding(FALSE);
 }
 
 static void put(const char *s, DWORD n)
@@ -81,9 +82,12 @@ static void put(const char *s, DWORD n)
     if (NtWriteFile(g_file, NULL, NULL, NULL, &io, s, n, &g_pos) >= 0) g_pos.QuadPart += n;
 }
 
+void (*log_holding)(BOOL on);
+
 static void open_log(void)
 {
     if (g_hold) return;
+    if (log_holding) log_holding(TRUE);
     open_file();
     if (g_file && g_nearly) { put(g_early, g_nearly); g_nearly = 0; }
 }
