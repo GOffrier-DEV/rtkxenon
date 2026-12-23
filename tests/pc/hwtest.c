@@ -130,7 +130,7 @@ int main(int argc, char **argv)
     if (argc > 1) return g_problems != 0;
 
     t = GetTickCount(); g_accesses = 0;
-    chip_start();
+    chip_start(FALSE);
     chip_set_mac(mac);
     printf("chip_start: %lu ms, %u register accesses, %s\n", GetTickCount() - t, g_accesses, g_failed ? "FAILED" : "ok");
     if (g_failed) return 1;
@@ -149,6 +149,9 @@ int main(int argc, char **argv)
             chip_disable();
             regs("disabled");
         }
+        chip_start(TRUE);                               /* must not drop the link */
+        regs("restarted");
+        if (g_phy_done || !(mdio_read(MII_BMSR) & 4)) { printf("the link was not kept\n"); g_problems++; }
     } else printf("no link: is a cable plugged in?\n");
 
     /* PHY loopback at 100 Mbit full duplex: frames we send must come straight back. */

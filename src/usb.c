@@ -25,9 +25,18 @@ void  UsbdResetDevice(USBD_DEVICE *dev);
 #define NTX         16          /* 160 full frames: a few TCP connections' windows. The kernel is
                                  * told a frame is sent once it is copied, so it never waits. */
 #define BUF_SIZE    16384       /* page aligned, so one hardware descriptor each */
+#ifdef BENCH
+#define NBENCH      BENCH_BUFFERS
+#else
+#define NBENCH      0
+#endif
 #define CTL_MS      1000
 #define TX_STALL_TICKS 10       /* 5 seconds */
-#define TX_PARTIAL  2           /* transfers in flight before packets are held back to fill one */
+/* Transfers in flight before packets are held back to fill one. The kernel can take two
+ * interrupts to report the last one as finished, so a low limit makes the later packets of
+ * a burst wait. With less than 3 under load the controller can run dry between two. */
+#define TX_PARTIAL_BUSY  3
+#define TX_PARTIAL_LIGHT 8
 
 typedef struct { USBD_TRANSFER x; u8 *buf; BOOL busy; } RX;
 typedef struct { USBD_TRANSFER x; u8 *buf; unsigned used; } TX;
@@ -51,6 +60,9 @@ static struct { USBD_DEVICE *dev; ENDPOINTS ep; } g_next;
 
 static volatile LONG g_slow, g_refused;
 
+/* 1 = resets itself when the worker has seen it */
+static KEVENT_ g_wake = { 1, { 0 }, 0, { &g_wake.waiters, &g_wake.waiters } };
+
 static USBD_DRIVER   g_driver;
 static KDPC          g_dpc;
 static volatile LONG g_req;
@@ -68,8 +80,46 @@ static TX g_tx[NTX];
 /* Running counts: buffers filled, handed to the controller, finished. */
 static u32   g_fill, g_sent, g_done;
 static DWORD g_txlock;
+static volatile u32 g_partial = TX_PARTIAL_LIGHT;
 static u32   g_nrx, g_ntx, g_nerr, g_ndrop;
 static USB_PERF g_perf;
+
+#ifdef BENCH
+static struct {
+    USBD_TRANSFER x[BENCH_BUFFERS];
+    u8           *buf[BENCH_BUFFERS];
+    volatile BOOL busy[BENCH_BUFFERS];
+    volatile BOOL run;
+    volatile LONG flying;
+    int           depth;
+    u32           len, first, last, done, bytes;
+    BOOL          set_park;     /* change the setting at the start, and put it back at the end */
+    u32           park, controller;
+} g_bench;
+
+/* Written in the DPC. A transfer added while the last one is already being sent is only
+ * noticed by the controller after an interrupt, so the rate is also taken without those. */
+static struct {
+    u32 since, busy, bytes, steady, steady_bytes, left[4];
+    BOOL ahead;                 /* two or more were still waiting after the last one finished */
+} g_out;
+
+static void out_submitted(void)
+{
+    if (g_sent - g_done == 1) { g_out.since = (u32)__mftb(); g_out.ahead = FALSE; }
+}
+
+static void out_finished(u32 bytes)     /* after g_done++ */
+{
+    u32 now = (u32)__mftb(), t = now - g_out.since, left = g_sent - g_done;
+    g_out.busy += t;
+    g_out.bytes += bytes;
+    if (g_out.ahead) { g_out.steady += t; g_out.steady_bytes += bytes; }
+    g_out.left[left < 3 ? left : 3]++;
+    g_out.ahead = left >= 2;
+    g_out.since = now;
+}
+#endif
 
 static u16 le16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
 
@@ -77,6 +127,15 @@ void usb_request(LONG bits)
 {
     InterlockedOr(&g_req, bits);
     KeInsertQueueDpc(&g_dpc, NULL, NULL);
+}
+
+void usb_wake(void) { KeSetEvent(&g_wake, 1, FALSE); }
+
+void usb_wait(DWORD ms)
+{
+    LARGE_INTEGER t;
+    t.QuadPart = -10000 * (LONGLONG)ms;     /* relative, in 100 ns */
+    KeWaitForSingleObject(&g_wake, 0, 0, FALSE, &t);
 }
 
 /* ---- registers ---- */
@@ -205,7 +264,7 @@ void usb_send(const u8 *frame, u32 len)
     }
     if (ok) g_ntx++; else g_ndrop++;
     /* Otherwise the next completion sends it. */
-    kick = g_sent != g_fill || g_sent - g_done < TX_PARTIAL;
+    kick = g_sent != g_fill || g_sent - g_done < g_partial;
     KfReleaseSpinLock(&g_txlock, irql);
     if (kick) usb_request(REQ_TX);
 }
@@ -219,6 +278,9 @@ static void tx_complete(USBD_TRANSFER *x, NTSTATUS status)
     if (!NT_SUCCESS(status) && g.tx_on) { g.tx_on = FALSE; g.io_failed = TRUE; g_nerr++; }
     t->used = 0;
     g_done++;                   /* one endpoint finishes transfers in order */
+#ifdef BENCH
+    out_finished(x->length);
+#endif
     KfReleaseSpinLock(&g_txlock, irql);
     tx_run();
 }
@@ -230,7 +292,7 @@ static void tx_run(void)
         TX *t = NULL;
         ULONG irql = KfAcquireSpinLock(&g_txlock);
         if (!g.gone && g.tx_on) {
-            if (g_sent == g_fill && g_sent - g_done < TX_PARTIAL && g_tx[g_fill % NTX].used) g_fill++;
+            if (g_sent == g_fill && g_sent - g_done < g_partial && g_tx[g_fill % NTX].used) g_fill++;
             if (g_sent != g_fill) t = &g_tx[g_sent++ % NTX];
         }
         KfReleaseSpinLock(&g_txlock, irql);
@@ -241,9 +303,101 @@ static void tx_run(void)
         t->x.buffer = t->buf;
         t->x.length = t->used;
         g_perf.tx_transfers++;
+#ifdef BENCH
+        out_submitted();
+#endif
         UsbdQueueAsyncTransfer(g.dev, &t->x);
     }
 }
+
+#ifdef BENCH
+/* ---- measuring: sends prepared buffers in turn, next to the normal traffic ---- */
+
+static void bench_complete(USBD_TRANSFER *x, NTSTATUS status);
+
+static void bench_submit(int i)
+{
+    USBD_TRANSFER *x = &g_bench.x[i];
+    memset(x, 0, sizeof *x);
+    x->complete = bench_complete;
+    x->endpoint = g.ep_out;
+    x->buffer = g_bench.buf[i];
+    x->length = g_bench.len;
+    g_bench.busy[i] = TRUE;
+    g_bench.flying++;
+    UsbdQueueAsyncTransfer(g.dev, x);
+}
+
+static void bench_complete(USBD_TRANSFER *x, NTSTATUS status)
+{
+    u32 now = (u32)__mftb();
+    int i = (int)(x - g_bench.x);
+    g_bench.busy[i] = FALSE;
+    g_bench.flying--;
+    if (!NT_SUCCESS(status)) {
+        g_bench.run = FALSE;
+        if (g.tx_on && !g.gone) { g.tx_on = FALSE; g.io_failed = TRUE; g_nerr++; }
+        return;
+    }
+    if (!g_bench.run) return;
+    if (!g_bench.done++) g_bench.first = now;
+    else g_bench.bytes += g_bench.len;
+    g_bench.last = now;
+    if (g.tx_on && !g.gone) bench_submit(i);
+}
+
+static void bench_dpc(void)             /* at the start and the end of a test */
+{
+    int i;
+    if (g_bench.set_park) g_bench.park = bench_park(g_bench.controller, g_bench.park);  /* swaps */
+    if (!g_bench.run || !g.present || g.gone || !g.tx_on || g_bench.flying) return;
+    for (i = 0; i < g_bench.depth; i++) bench_submit(i);
+}
+
+u32  usb_controller(void)       { return ((const u8 *)g.dev)[8] & 3; }
+BOOL usb_tx_room(void)          { return g_fill - g_done < NTX - 1; }
+BOOL usb_bench_idle(void)       { return !g_bench.flying; }
+u8  *usb_bench_buffer(int i)    { return g_bench.buf[i]; }
+
+void usb_bench_start(int depth, u32 len, BOOL set_park, u32 park)
+{
+    g_bench.depth = depth;
+    g_bench.len = len;
+    g_bench.done = g_bench.bytes = g_bench.first = g_bench.last = 0;
+    g_bench.controller = usb_controller();
+    g_bench.set_park = set_park;
+    g_bench.park = park;
+    g_bench.run = TRUE;
+    __lwsync();
+    usb_request(REQ_BENCH);
+}
+
+void usb_bench_stop(BENCH_RESULT *r)
+{
+    int i = 0;
+    g_bench.run = FALSE;
+    usb_request(REQ_BENCH);
+    do Sleep(2); while (g_bench.flying && ++i < 500);
+    r->bytes = g_bench.bytes;
+    r->ticks = g_bench.last - g_bench.first;
+    r->transfers = g_bench.done;
+}
+
+void usb_log_tx(BOOL show)
+{
+    static u32 last;
+    u32 now = (u32)__mftb(), all = now - last;
+    if (show && g_out.busy)
+        log_thread("  out: busy %u%%, %u Mbit/s while busy, %u with 2 or more waiting; left waiting 0/1/2/3+: %u/%u/%u/%u",
+                   g_out.busy / (all / 100 + 1), (u32)((ULONGLONG)g_out.bytes * 400 / g_out.busy),
+                   g_out.steady ? (u32)((ULONGLONG)g_out.steady_bytes * 400 / g_out.steady) : 0,
+                   g_out.left[0], g_out.left[1], g_out.left[2], g_out.left[3]);
+    /* The rest belongs to the DPC. Losing an update now and then is fine. */
+    g_out.busy = g_out.bytes = g_out.steady = g_out.steady_bytes = 0;
+    memset(g_out.left, 0, sizeof g_out.left);
+    last = now;
+}
+#endif
 
 /* ---- starting and stopping packet transfers ---- */
 
@@ -254,6 +408,9 @@ static void tx_cancel(void)
     u32 i, first = g_done;
     g.tx_on = FALSE;
     for (i = g_sent; i != first; ) UsbdCancelAsyncTransfer(&g_tx[--i % NTX].x);
+#ifdef BENCH
+    for (i = 0; i < BENCH_BUFFERS; i++) if (g_bench.busy[i]) UsbdCancelAsyncTransfer(&g_bench.x[i]);
+#endif
 }
 
 static void rx_cancel(void)
@@ -282,7 +439,13 @@ static void io_start(void)
     for (i = 0; i < NRX; i++) rx_submit(&g_rx[i]);
 }
 
-static BOOL tx_idle(void) { return !g.tx_on && g_sent == g_done; }
+static BOOL tx_idle(void)
+{
+#ifdef BENCH
+    if (g_bench.flying) return FALSE;
+#endif
+    return !g.tx_on && g_sent == g_done;
+}
 static BOOL rx_idle(void)
 {
     int i;
@@ -318,6 +481,9 @@ void usb_start_io(void)
     __lwsync();
     usb_request(REQ_START);
 }
+
+/* Packets held back at this moment go out with the next completion, as always. */
+void usb_set_busy(BOOL busy) { g_partial = busy ? TX_PARTIAL_BUSY : TX_PARTIAL_LIGHT; }
 
 BOOL usb_io_failed(void) { return g.io_failed; }
 
@@ -358,6 +524,7 @@ static void open_device(USBD_DEVICE *dev, const ENDPOINTS *e)
     log_dpc("adapter connected (in %02X/%u, out %02X/%u)", e->in, e->in_max, e->out, e->out_max);
     __lwsync();
     g.present = TRUE;
+    usb_wake();
 }
 
 static void add(USBD_DEVICE *dev)
@@ -425,6 +592,7 @@ static void close_next(USBD_TRANSFER *x, NTSTATUS status)
     UsbdRemoveDeviceComplete(dev);
     __lwsync();
     g.closed = TRUE;
+    usb_wake();
 }
 
 static void remove(USBD_DEVICE *dev)
@@ -466,6 +634,9 @@ static void dpc(KDPC *d, void *context, void *a, void *b)
     (void)d; (void)context; (void)a; (void)b;
     if (req & REQ_CTL) ctl_submit();            /* must answer even when unplugged */
     if (req & REQ_ADOPT) adopt();
+#ifdef BENCH
+    if (req & REQ_BENCH) bench_dpc();           /* also unplugged: puts the park setting back */
+#endif
     if (!g.present || g.gone) return;
     if (req & REQ_RESET) {      /* leads to remove(), then add() again */
         UsbdResetDevice(g.dev);
@@ -483,11 +654,14 @@ static void dpc(KDPC *d, void *context, void *a, void *b)
 BOOL usb_init(void)
 {
     /* 2 = system memory, 4 = PAGE_READWRITE */
-    u8 *p = (u8 *)MmAllocatePhysicalMemoryEx(2, (NRX + NTX) * BUF_SIZE + 4096, 4, 0, 0xFFFFFFFF, 4096);
+    u8 *p = (u8 *)MmAllocatePhysicalMemoryEx(2, (NRX + NTX + NBENCH) * BUF_SIZE + 4096, 4, 0, 0xFFFFFFFF, 4096);
     int i;
     if (!p) return FALSE;
     for (i = 0; i < NRX; i++, p += BUF_SIZE) g_rx[i].buf = p;
     for (i = 0; i < NTX; i++, p += BUF_SIZE) g_tx[i].buf = p;
+#ifdef BENCH
+    for (i = 0; i < NBENCH; i++, p += BUF_SIZE) g_bench.buf[i] = p;
+#endif
     g_ctl.buf = p;
     g_ctl.done.waiters.Flink = g_ctl.done.waiters.Blink = &g_ctl.done.waiters;
     KeInitializeDpc(&g_dpc, (void *)dpc, NULL);

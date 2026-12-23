@@ -88,6 +88,7 @@ static void svc_set_mac(const u8 *mac)
     if (memcmp(g_mac, mac, 6) != 0) {
         memcpy(g_mac, mac, 6);
         g_mac_changed = TRUE;
+        usb_wake();
     }
     KfReleaseSpinLock(&g_lock, irql);
 }
@@ -100,6 +101,7 @@ static void svc_attach(NIC_DEVICE *dev, const ATTACH_INFO *info)
     KfReleaseSpinLock(&g_lock, irql);
     /* The kernel ignores link reports until this returns, so repeat it later. */
     g_announce = 3;
+    usb_wake();
 }
 
 static void svc_detach(NIC_DEVICE *dev)
@@ -216,6 +218,7 @@ void nic_unregister(void)
 }
 
 BOOL nic_released(void) { return g_released; }
+BOOL nic_attached(void) { return g_info.received != NULL; }
 BOOL nic_link_up(void)  { return (g_link & LINK_UP) != 0; }
 
 void nic_set_link(u16 phy)

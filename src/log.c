@@ -15,7 +15,7 @@ ULONG DbgPrint(const char *fmt, ...);
 
 /* Lines from the DPC wait here unformatted. The C library's printf functions use
  * per-thread data and may allocate memory, which hangs the console in a DPC. */
-static struct { const char *fmt; DWORD arg[ARGS]; } g_line[LINES];
+static struct { const char *fmt; DWORD time, arg[ARGS]; } g_line[LINES];
 static volatile LONG g_head, g_tail, g_lost;
 static HANDLE g_file;           /* open only while writing, so the log can be copied any time */
 static char g_path[80];
@@ -88,9 +88,13 @@ static void open_log(void)
     if (g_file && g_nearly) { put(g_early, g_nearly); g_nearly = 0; }
 }
 
-static void put_line(const char *s)
+static void put_line(DWORD time, const char *text)
 {
-    DWORD n = (DWORD)strlen(s);
+    char s[WIDTH + 16];
+    DWORD n;
+    _snprintf(s, sizeof s - 1, "%7u.%03u  %s", time / 1000, time % 1000, text);
+    s[sizeof s - 1] = 0;
+    n = (DWORD)strlen(s);
     DbgPrint("rtkxenon: %s\n", s);
     if (!g_file) {
         if (g_nearly + n + 2 > sizeof g_early) return;
@@ -117,6 +121,7 @@ void log_dpc(const char *fmt, ...)
     int i;
     if (h - g_tail >= LINES) { g_lost++; return; }
     g_line[h & (LINES - 1)].fmt = fmt;
+    g_line[h & (LINES - 1)].time = GetTickCount();
     va_start(ap, fmt);
     for (i = 0; i < ARGS; i++) g_line[h & (LINES - 1)].arg[i] = va_arg(ap, DWORD);
     va_end(ap);
@@ -133,7 +138,7 @@ void log_thread(const char *fmt, ...)
     va_end(ap);
     s[WIDTH - 1] = 0;
     open_log();
-    put_line(s);
+    put_line(GetTickCount(), s);
     close_file();
 }
 
@@ -149,11 +154,11 @@ void log_drain(void)
             char text[WIDTH];
             _snprintf(text, WIDTH - 1, fmt, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
             text[WIDTH - 1] = 0;
-            put_line(text);
+            put_line(g_line[g_tail & (LINES - 1)].time, text);
         }
         __lwsync();
         g_tail++;
     }
-    if (g_lost) { g_lost = 0; put_line("(some lines were lost)"); }
+    if (g_lost) { g_lost = 0; put_line(GetTickCount(), "(some lines were lost)"); }
     close_file();
 }

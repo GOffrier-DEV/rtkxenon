@@ -25,6 +25,15 @@ used here match. Offsets are in bytes, all fields 32-bit unless noted.
 - A transfer without data must have a NULL buffer.
 - Structures: see `src/xusbd.h`.
 
+## Threads
+
+- System threads (`ExCreateThread` flag 2) have priorities 2 to 9, normally 5. Games have 10 to
+  17, normally 13. Flag 20 or `KeSetPriorityClassThread(thread, 1)` gives a system thread those.
+- On hardware threads 2 to 5, priorities 2 to 9 run only in a window of about 1 ms that starts
+  at each vertical blank, even if the hardware thread is idle, and 10 to 17 only outside it.
+- On hardware threads 0 and 1 there is no such window, so priorities 2 to 9 never run, and
+  `KeSetAffinityThread` stops the console when asked to put such a thread there.
+
 ## Network devices
 
 `NicRegisterDevice(2, dev)` adds a device to the slot used by USB wireless adapters.

@@ -16,8 +16,8 @@ Needs a console that runs unsigned code, on kernel 17489 to 17559, with USB 2.0 
 1. Build it (see below) and copy `build/rtkxenon.xex` to a USB stick (not NAND, so it is easy to undo).
 2. Set it as a plugin in DashLaunch's `launch.ini` and restart.
 3. Take the network cable out of the console, put it in the adapter, and plug the adapter in.
-   It can stay plugged in: the link is then up about 4 seconds after the plugin loads, in time
-   for the automatic Xbox Live sign-in.
+   It can stay plugged in: the link is then up about 0.4 seconds after the plugin loads, in time
+   for the automatic Xbox Live sign-in. As the first plugin in `launch.ini` it loads soonest.
 
 The console prefers its built-in port, so the adapter is only used while that port is empty.
 It keeps the console's own MAC address. A Microsoft Wi-Fi adapter is not used while this one
@@ -39,11 +39,15 @@ framing on the PC, `tests/ftpbench.sh` tests transfers with a console that runs 
 The former needs Visual Studio with C++. `tests\hwtest.bat` runs the chip code against
 a real adapter on the PC, which must first be switched to the WinUSB driver.
 
+`build.bat bench` builds `build/rtkxenon-bench.xex`, a development version that sends test
+frames for about 16 seconds, a minute after the link is up, and logs how fast that went.
+
 ## Layout
 
 - `src/chip.c`: chip setup, ported from the Linux r8152 driver
 - `src/usb.c`: device arrival, register access, packet transfers
 - `src/rescan.c`: finds an adapter that was plugged in before the plugin loaded
+- `src/bench.c`: measures sending, only in the bench build
 - `src/nic.c`: network device interface to the kernel
 - `src/main.c`: plugin entry and worker thread
 - `tools/deploy.ps1`: updates and restarts a console that runs xbdm, and shows the log

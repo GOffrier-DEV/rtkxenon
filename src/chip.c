@@ -11,11 +11,17 @@
 #define RX_BUF_SIZE     16384
 #define FRAME_SIZE      (1500 + 18 + 4)             /* mtu_to_size(1500) */
 #define RX_RESERVED     (FRAME_SIZE + 24 + 8)
-#define COALESCE_HIGH   250000U
+#define COALESCE_HIGH   250000U                     /* ns; Linux at high speed */
+#define COALESCE_LIGHT  15000U                      /* what Linux uses for the newer chips */
 
 #define MII_BMCR        0
+#define MII_BMSR        1
 #define MII_ADVERTISE   4
+#define MII_LPA         5
 #define MII_CTRL1000    9
+#define MII_STAT1000    10
+#define BMSR_LINK_DONE  0x0024                      /* link up, negotiation finished */
+#define LPA_1000FULL    0x0800
 #define BMCR_RESET      0x8000
 #define BMCR_ANENABLE   0x1000
 #define BMCR_PDOWN      0x0800
@@ -27,6 +33,8 @@
 
 static int g_version;
 static u16 g_ocp_base;
+static BOOL g_phy_done;         /* the PHY has our settings, not those it started with */
+static BOOL g_busy;
 
 /* ---- register access ---- */
 
@@ -138,7 +146,7 @@ static void r8153_aldps_en(BOOL on)
     phy_mod(OCP_POWER_CFG, EN_ALDPS, on ? EN_ALDPS : 0);
     if (on) return;
     for (i = 0; i < 20 && usb_regs_ok(); i++) {
-        Sleep(1);
+        Sleep(2);               /* at least 1 ms: Sleep(1) can end at once, on the next tick */
         if (read16(PLA, 0xE000) & 0x0100) break;
     }
 }
@@ -197,18 +205,49 @@ static u16 r8153_phy_status(u16 desired)
 static void wake_off(void)      /* rtl_runtime_suspend_enable(false), __rtl_set_wol(0) */
 {
     write8(PLA, PLA_CRWECR, CRWECR_CONFIG);
-    mod16(PLA, PLA_CONFIG34, LINK_ON_WAKE_EN, 0);
+    mod16(PLA, PLA_CONFIG34, LINK_ON_WAKE_EN | LINK_OFF_WAKE_EN, 0);
     mod16(PLA, PLA_CONFIG5, UWF_EN | BWF_EN | MWF_EN, 0);
     write8(PLA, PLA_CRWECR, CRWECR_NORAML);
     mod16(PLA, PLA_CFG_WOL, MAGIC_EN, 0);
-    write8(PLA, PLA_CRWECR, CRWECR_CONFIG);
-    mod16(PLA, PLA_CONFIG34, LINK_OFF_WAKE_EN, 0);
-    write8(PLA, PLA_CRWECR, CRWECR_NORAML);
 }
 
 /* ---- main sequences ---- */
 
-static void r8153_init(void)
+/* TRUE if the PHY already has a link that negotiating again would not improve. That takes
+ * about 3 seconds. Energy-efficient Ethernet may be on in such a link; the MAC side is then
+ * left as it is too, so both agree, and Linux uses this chip with it on. */
+static BOOL link_usable(void)
+{
+    u16 phy = chip_link(), bmcr, bmsr, adv, lpa, ctrl, stat;
+    BOOL ok;
+    if (!(phy & LINK_STATUS)) return FALSE;
+    bmcr = mdio_read(MII_BMCR);
+    bmsr = mdio_read(MII_BMSR);
+    adv  = mdio_read(MII_ADVERTISE);
+    lpa  = mdio_read(MII_LPA);
+    ctrl = mdio_read(MII_CTRL1000);
+    stat = mdio_read(MII_STAT1000);
+    if (!usb_regs_ok()) return FALSE;
+    ok = (bmcr & (BMCR_ANENABLE | BMCR_PDOWN)) == BMCR_ANENABLE &&
+         (bmsr & BMSR_LINK_DONE) == BMSR_LINK_DONE &&
+         /* We offered everything, so the result is the best both can do... */
+         (adv & ADV_10_100_ALL) == ADV_10_100_ALL && (ctrl & ADV_1000FULL) &&
+         /* ...unless the PHY fell back to a lower speed... */
+         (!(stat & LPA_1000FULL) || (phy & (_1000bps | FULL_DUP)) == (_1000bps | FULL_DUP)) &&
+         /* ...or flow control, which gigabit into USB 2.0 needs, was not offered. */
+         ((adv & ADV_PAUSE) == ADV_PAUSE || !(lpa & ADV_PAUSE));
+    log_thread("link at start: PHY %04X, ours %04X %04X, partner's %04X %04X: %s",
+               phy, adv, ctrl, lpa, stat, ok ? "keeping it" : "negotiating again");
+    return ok;
+}
+
+static void adc_cfg(void)
+{
+    if (g_version <= 5) phy_write(OCP_ADC_CFG, CKADSEL_L | ADC_EN | EN_EMI_L);
+}
+
+/* Returns TRUE if the PHY was left alone because its link is good. */
+static BOOL r8153_init(BOOL keep_link)
 {
     int i;
 
@@ -218,9 +257,12 @@ static void r8153_init(void)
         Sleep(20);
     }
     r8153_phy_status(0);
-    if (g_version <= 5) phy_write(OCP_ADC_CFG, CKADSEL_L | ADC_EN | EN_EMI_L);
-    if (mdio_read(MII_BMCR) & BMCR_PDOWN)
-        mdio_write(MII_BMCR, (u16)(mdio_read(MII_BMCR) & ~BMCR_PDOWN));
+    keep_link = keep_link && link_usable();
+    if (!keep_link) {
+        adc_cfg();
+        if (mdio_read(MII_BMCR) & BMCR_PDOWN)
+            mdio_write(MII_BMCR, (u16)(mdio_read(MII_BMCR) & ~BMCR_PDOWN));
+    }
     r8153_phy_status(PHY_STAT_LAN_ON);
     r8153_u2p3en(FALSE);
 
@@ -260,6 +302,7 @@ static void r8153_init(void)
     mod8(PLA, PLA_LWAKE_CTRL_REG, LANWAKE_PIN, 0);
     mod16(USB, USB_USB_CTRL, RX_AGG_DISABLE | RX_ZERO_EN, 0);
     mod16(PLA, PLA_RSTTALLY, 0, TALLY_RESET);
+    return keep_link;
 }
 
 static void r8153_hw_phy_cfg(void)
@@ -328,8 +371,7 @@ static void rtl8153_up(void)
     r8153_u2p3en(FALSE);
     r8153_aldps_en(FALSE);
     r8153_first_init();
-    mod8(PLA, PLA_CONFIG6, 0, LANWAKE_CLR_EN);
-    mod8(PLA, PLA_LWAKE_CTRL_REG, LANWAKE_PIN, 0);
+    /* Linux sets the LANWAKE bits here again; r8153_init() has always just done it. */
     mod16(USB, USB_SSPHYLINK1, DELAY_PHY_PWR_CHG, 0);
     r8153_aldps_en(TRUE);
     if (g_version >= 5) r8153_u2p3en(TRUE);
@@ -364,11 +406,21 @@ BOOL chip_read_mac(u8 mac[6])
     return !(b[0] & 1) && (b[0] | b[1] | b[2] | b[3] | b[4] | b[5]);
 }
 
-void chip_start(void)
+void chip_setup_phy(void)
 {
-    r8153_init();
+    if (g_phy_done) return;
+    adc_cfg();
     r8153_hw_phy_cfg();
     rtl8152_set_speed();
+    g_phy_done = usb_regs_ok();
+}
+
+/* Nothing in r8153_init() or rtl8153_up() makes the PHY drop its link, only
+ * chip_setup_phy() does. */
+void chip_start(BOOL keep_link)
+{
+    g_phy_done = FALSE;
+    if (!r8153_init(keep_link)) chip_setup_phy();
     rtl8153_up();
 }
 
@@ -388,6 +440,20 @@ u16 chip_link(void)
     return v == 0xFFFF ? 0 : v;             /* a failed read */
 }
 
+/* How long the chip collects received packets before it hands them over. Linux stops the chip
+ * to change this, but its first version wrote it while running, as here. If the timer is
+ * already past a new, shorter limit, it should at worst run full once: 16 bits, 0.5 ms. */
+static void set_rx_delay(void)
+{
+    write16(USB, USB_RX_EARLY_TIMEOUT, (g_busy ? COALESCE_HIGH : COALESCE_LIGHT) / 8);
+}
+
+void chip_set_busy(BOOL busy)
+{
+    g_busy = busy;
+    set_rx_delay();
+}
+
 void chip_enable(void)                      /* rtl8153_enable(), rtl_enable(), set_rx_mode */
 {
     u16 link = chip_link();
@@ -395,7 +461,7 @@ void chip_enable(void)                      /* rtl8153_enable(), rtl_enable(), s
     u8 all[8];
 
     mod16(PLA, PLA_EEEP_CR, EEEP_CR_EEEP_TX, (link & _10bps) ? EEEP_CR_EEEP_TX : 0);
-    write16(USB, USB_RX_EARLY_TIMEOUT, COALESCE_HIGH / 8);
+    set_rx_delay();
     write16(USB, USB_RX_EARLY_SIZE, (RX_BUF_SIZE - RX_RESERVED) / 4);
     mod16(PLA, PLA_TCR1, IFG_MASK, half ? IFG_144NS : IFG_96NS);
     mod16(PLA, PLA_MAC_PWR_CTRL4, TX10MIDLE_EN, half ? 0 : TX10MIDLE_EN);

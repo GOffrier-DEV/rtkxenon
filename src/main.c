@@ -12,6 +12,8 @@ LONG  XexGetModuleHandle(const char *name, HANDLE *h);
 LONG  XexGetProcedureAddress(HANDLE h, DWORD ordinal, void *out);
 typedef struct { WORD major, minor, build, qfe; } KRNL_VERSION;
 __declspec(dllimport) KRNL_VERSION XboxKrnlVersion;     /* a variable, not a function */
+void  KeSetPriorityClassThread(void *thread, BOOL foreground);
+LONG  KeSetBasePriorityThread(void *thread, LONG increment);
 
 /* A kernel event: type, signalled, wait list. Set once, when the USB devices that were
  * connected at power-on have been set up, at the latest after 15 seconds. */
@@ -31,15 +33,45 @@ static const WCHAR *g_toast;    /* the newest wins; shown once the system can */
 static void notify(const WCHAR *text) { g_toast = text; }
 
 #define MAX_TRIES 3
-/* in 100 ms ticks since the plugin was loaded */
-#define LOG_TICKS    50         /* drives are mounted */
-#define TOAST_TICKS  200        /* the system's message display is running */
-#define RESCAN_TICKS 160        /* the event above is always set by now */
+/* in ms since the plugin was loaded */
+#define LOG_MS    5000          /* drives are mounted */
+#define TOAST_MS  20000         /* the system's message display is running */
+#define RESCAN_MS 16000         /* the event above is always set by now */
 
-static DWORD g_started;         /* when the chip was last started */
+/* how long the worker sleeps, in ms, unless usb_wake() ends it */
+#define WAIT_IDLE 100
+#define WAIT_LINK 20            /* a link is expected soon */
+#define WAIT_BOOT 10            /* for the event above */
+
+static HANDLE g_thread;         /* the worker's kernel object */
+static DWORD g_started;         /* when the chip was last started or lost its link */
+
+/* System threads normally have priorities 2 to 9, which the kernel runs only for about 1 ms
+ * after each vertical blank: a wait then costs up to 16 ms. While there is no link we run
+ * at a game's highest priority instead, like the kernel's own file system threads. The
+ * worker nearly always waits for the chip, so it takes little time from others. With a link,
+ * that 1 ms is plenty, and games are not interrupted. */
+static void set_urgent(BOOL on)
+{
+    static BOOL now;
+    if (now == on) return;
+    now = on;
+    if (on) KeSetPriorityClassThread(g_thread, TRUE);       /* 10 to 17 */
+    KeSetBasePriorityThread(g_thread, on ? 16 : 0);         /* 16 = the highest of these */
+    if (!on) KeSetPriorityClassThread(g_thread, FALSE);
+}
+
+/* TRUE at most once every ms milliseconds, however often the worker wakes up. */
+static BOOL due(DWORD *next, DWORD ms)
+{
+    DWORD t = GetTickCount();
+    if ((LONG)(t - *next) < 0) return FALSE;
+    *next = t + ms;
+    return TRUE;
+}
 
 /* Starts the chip from any state. Returns FALSE if a register access failed. */
-static BOOL start_chip(BOOL *supported)
+static BOOL start_chip(BOOL *supported, BOOL keep_link)
 {
     u8 mac[6];
     DWORD t = GetTickCount();
@@ -56,7 +88,7 @@ static BOOL start_chip(BOOL *supported)
         log_thread("the adapter has no valid MAC address, making one up");
     }
     log_thread("adapter MAC %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    chip_start();
+    chip_start(keep_link);
     if (nic_released()) nic_reset(mac);     /* never while the kernel still holds the device */
     nic_take_mac(mac);
     chip_set_mac(mac);
@@ -64,6 +96,7 @@ static BOOL start_chip(BOOL *supported)
     log_thread("chip started in %u ms", GetTickCount() - t);
     g_started = GetTickCount();
     usb_request(REQ_REGISTER);
+    usb_wake();                 /* the link may be up already */
     return TRUE;
 }
 
@@ -75,16 +108,23 @@ static void stop_packets(void)
 
 static void link_down(void)
 {
+    set_urgent(TRUE);
     nic_set_link(0);
     log_thread("link down");
     chip_disable();
+    g_started = GetTickCount();
 }
 
-static void poll_link(void)
+static void poll_link(BOOL attached)
 {
     static u16 last;
-    u16 phy = chip_link();
-    BOOL up = (phy & LINK_STATUS) != 0;
+    u16 phy;
+    BOOL up;
+    /* Not before the kernel has given us its MAC address: with the link up it asks for an
+     * IP address at once, and the reply goes to that MAC. */
+    if (!attached && GetTickCount() - g_started < 500) return;
+    phy = chip_link();
+    up = (phy & LINK_STATUS) != 0;
     if (!usb_regs_ok()) return;
     /* A changed speed means the link dropped between two polls. */
     if (nic_link_up() && (!up || phy != last)) link_down();
@@ -97,11 +137,12 @@ static void poll_link(void)
             return;
         }
         nic_set_link(phy);
-        log_thread("link up at %u ms, %s Mbit/s %s duplex", GetTickCount(),
+        log_thread("link up, %s Mbit/s %s duplex",
                    (phy & _1000bps) ? "1000" : (phy & _100bps) ? "100" : "10",
                    (phy & FULL_DUP) ? "full" : "half");
         notify(L"USB Ethernet connected");
     }
+    if (!up) chip_setup_phy();  /* if the first link was kept, this was left to do */
     /* Until the first negotiation is over the link is "not known yet", as with the
      * built-in port, so the system waits instead of reporting no network. */
     if (!up && GetTickCount() - g_started >= 5000) nic_set_link(0);
@@ -146,42 +187,82 @@ static void log_counters(void)
                    (rx - last_rx) / p.rx_transfers, (rx - last_rx) * 10 / p.rx_transfers % 10,
                    (tx - last_tx) / p.tx_transfers, (tx - last_tx) * 10 / p.tx_transfers % 10,
                    p.rx_ticks / 50000, p.rx_longest / 50);
+#ifdef BENCH
+    usb_log_tx(tx - last_tx > 10000);
+#endif
     seen = rx + tx + err + drop;
     last_rx = rx;
     last_tx = tx;
+}
+
+#define BUSY_FRAMES  300        /* per 100 ms, both ways: above what games send */
+#define QUIET_FRAMES 150
+#define QUIET_TICKS  10
+
+/* Few packets, as in games: pass each on at once. Many: group them, which costs less
+ * processor time. Slow to go back, so that pauses in a transfer do not count. */
+static void watch_load(void)
+{
+    static u32 last;
+    static int quiet;
+    static BOOL busy;
+    u32 rx, tx, err, drop, n;
+    usb_counters(&rx, &tx, &err, &drop);
+    n = rx + tx - last;
+    last = rx + tx;
+    quiet = n < QUIET_FRAMES ? quiet + 1 : 0;
+    if (busy ? quiet < QUIET_TICKS : n < BUSY_FRAMES) return;
+    busy = !busy;
+    usb_set_busy(busy);
+    chip_set_busy(busy);
 }
 
 static DWORD WINAPI worker(void *arg)
 {
     WORD build = XboxKrnlVersion.build;
     BOOL running = FALSE, scanned = FALSE;
+    BOOL fresh = TRUE;          /* the device has neither been started nor failed yet */
+    BOOL log_open = FALSE;
     int tries = 0, io_tries = 0, resets = 0;
-    u32 n = 0;
+    DWORD loaded = GetTickCount(), wait = 0;
+    DWORD next_tick = loaded, next_minute = loaded + 60000, next_log = loaded + 10000, next_load = loaded;
     (void)arg;
 
-    log_thread("rtkxenon, kernel %u, loaded at %u ms", build, GetTickCount());
+    set_urgent(TRUE);
+
+    log_thread("rtkxenon, kernel %u", build);
     if (build < 17489 || build > 17559) return quit("untested kernel, doing nothing");
     if (!usb_init()) return quit("could not start");
 
-    for (;; n++) {
+    for (;;) {
         u8 mac[6];
-        Sleep(100);
-        if (n == LOG_TICKS) log_release();
+        DWORD age;
+        BOOL tick, attached;
+        usb_wait(wait);
+        age = GetTickCount() - loaded;
+        if (!log_open && age >= LOG_MS) { log_open = TRUE; log_release(); }
         log_drain();
-        if (n >= TOAST_TICKS && g_toast) { show(g_toast); g_toast = NULL; }
+        if (age >= TOAST_MS && g_toast) { show(g_toast); g_toast = NULL; }
         if (usb_too_slow()) notify(L"USB Ethernet: connected too slowly, please replug it");
 
         /* Adapters that were connected before we registered. Not before the event: the
          * system waits for it, and reconnecting a device would delay it. */
-        if (!scanned && !usb_gone() && (UsbdBootEnumerationDoneEvent[1] || n >= RESCAN_TICKS)) {
+        if (!scanned && !usb_gone() && (UsbdBootEnumerationDoneEvent[1] || age >= RESCAN_MS)) {
             scanned = TRUE;
             if (!usb_present()) {
-                log_thread("looking for a connected adapter at %u ms", GetTickCount());
+                log_thread("looking for a connected adapter");
                 rescan_unclaimed();
             }
         }
+
+        set_urgent(!scanned || (usb_present() && !usb_gone() &&
+                   (!running || !nic_link_up() || usb_io_failed() || !usb_regs_ok())));
+        wait = !scanned ? WAIT_BOOT :
+               running && !nic_link_up() && GetTickCount() - g_started < 15000 ? WAIT_LINK : WAIT_IDLE;
+
         if (usb_gone()) {
             running = FALSE;
+            fresh = !resets;
             tries = io_tries = 0;
             if (usb_closed() && nic_released()) usb_accept_next();
             continue;
@@ -208,8 +289,10 @@ static DWORD WINAPI worker(void *arg)
             BOOL supported = TRUE;
             if (tries > MAX_TRIES) continue;                    /* given up until it is replugged */
             nic_set_link(0);
-            stop_packets();
-            if (++tries <= MAX_TRIES) running = start_chip(&supported);
+            if (!fresh) stop_packets();
+            /* After a failure the PHY is set up again too, link or not. */
+            if (++tries <= MAX_TRIES) running = start_chip(&supported, fresh);
+            fresh = FALSE;
             if (usb_gone() || running) continue;
             if (!supported) {
                 tries = MAX_TRIES + 1;
@@ -226,18 +309,35 @@ static DWORD WINAPI worker(void *arg)
             continue;
         }
 
+        attached = nic_attached();      /* before taking the MAC, which is set first */
+        __lwsync();
         if (nic_take_mac(mac)) {
             chip_set_mac(mac);
             log_thread("using MAC %02X:%02X:%02X:%02X:%02X:%02X",
                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
         }
-        if (n % 5 == 0 || !nic_link_up()) poll_link();
-        if (n % 5 == 0) {
+        tick = due(&next_tick, 500);
+        if (tick || !nic_link_up()) poll_link(attached);
+        if (nic_link_up() && usb_regs_ok() && due(&next_load, 100)) watch_load();
+        if (tick) {
             usb_tick();
             if (nic_need_announce()) usb_request(REQ_LINK);
         }
-        if (n % 600 == 0) tries = io_tries = resets = 0;        /* it has been working for a while */
-        if (n % 100 == 0) log_counters();
+        if (due(&next_minute, 60000)) tries = io_tries = resets = 0;    /* working for a while */
+        if (due(&next_log, 10000)) log_counters();
+#ifdef BENCH
+        {
+            static DWORD up_since;      /* a minute with a link, so signing in is over */
+            static BOOL done;
+            if (!nic_link_up()) up_since = 0;
+            else if (!up_since) up_since = GetTickCount();
+            else if (!done && GetTickCount() - up_since > 60000) {
+                done = TRUE;
+                bench_run(mac);
+                usb_log_tx(FALSE);
+            }
+        }
+#endif
     }
 }
 
@@ -245,10 +345,11 @@ BOOL WINAPI DllMain(HANDLE module, DWORD reason, void *reserved)
 {
     (void)module; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
-        HANDLE h;
         DWORD id;
-        /* 2 = system thread, so it outlives the running title */
-        ExCreateThread(&h, 0, &id, (void *)XapiThreadStartup, worker, NULL, 2);
+        /* 2 = system thread, so it outlives the running title. 0x20 = a game's priorities, see
+         * set_urgent(). 0x80 = return the object, not a handle. Top byte: hardware thread 2,
+         * where the USB work runs anyway; low priorities are not allowed on 0 and 1. */
+        ExCreateThread(&g_thread, 0, &id, (void *)XapiThreadStartup, worker, NULL, 0x040000A2);
     }
     return TRUE;
 }

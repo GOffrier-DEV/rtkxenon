@@ -2,9 +2,10 @@
 # Needs a console running xbdm and set as the default in the Xbox 360 SDK (xbsetcfg), an FTP
 # server running on it for writing, and Hdd:\rtkxenon.xex set as a plugin. The previous version is kept as rtkxenon-prev.xex.
 #   tools\deploy.ps1                 copy, restart, show the log
+#   tools\deploy.ps1 -Build rtkxenon-bench   another version from build\
 #   tools\deploy.ps1 -LogOnly        only fetch and show the newest log
 #   tools\deploy.ps1 -Rollback       put the previous version back and restart
-param([switch]$LogOnly, [switch]$Rollback, [int]$BootTimeout = 150, [int]$Settle = 45, [string]$FtpUser = 'xbox:xbox')
+param([switch]$LogOnly, [switch]$Rollback, [int]$BootTimeout = 150, [int]$Settle = 45, [string]$FtpUser = 'xbox:xbox', [string]$Build = 'rtkxenon')
 $ErrorActionPreference = 'Stop'
 $sdk = if ($env:XEDK) { $env:XEDK } else { "${env:ProgramFiles(x86)}\Microsoft Xbox 360 SDK" }
 $bin = "$sdk\bin\win32"
@@ -45,7 +46,7 @@ if ($Rollback) {
     Send-File "$root\build\rollback.xex" 'rtkxenon.xex'
     $new = "$root\build\rollback.xex"
 } else {
-    $new = "$root\build\rtkxenon.xex"
+    $new = "$root\build\$Build.xex"
     # Fetch the running version first, so there is always one to go back to.
     Invoke-Tool xbcp.exe '/Y', 'xHDD:\rtkxenon.xex', "$root\build\console-current.xex" | Out-Null
     if ((Get-FileHash "$root\build\console-current.xex").Hash -ne (Get-FileHash $new).Hash) {
