@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* RTL8153 register definitions, copied unchanged from Linux v6.12
  * drivers/net/usb/r8152.c and include/linux/usb/r8152.h.
- * Copyright (c) 2014 Realtek Semiconductor Corp. All rights reserved. */
+ * Copyright (c) 2014 Realtek Semiconductor Corp. All rights reserved.
+ * Extracted in 2026 for the Xbox 360 port; only BIT() was added. */
 #ifndef R8152_REGS_H
 #define R8152_REGS_H
 

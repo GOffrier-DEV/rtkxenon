@@ -19,12 +19,15 @@ NTSTATUS UsbdOpenEndpoint(USBD_DEVICE *dev, DWORD type, DWORD address, DWORD max
                           DWORD interval, void **endpoint);
 void  UsbdQueueCloseEndpoint(USBD_DEVICE *dev, USBD_TRANSFER *xfer);
 void  UsbdResetEndpoint(USBD_DEVICE *dev, void *endpoint, BOOL reset_toggle);
+void  UsbdResetDevice(USBD_DEVICE *dev);
 
 #define NRX         4
-#define NTX         4
+#define NTX         16          /* 160 full frames: a few TCP connections' windows. The kernel is
+                                 * told a frame is sent once it is copied, so it never waits. */
 #define BUF_SIZE    16384       /* page aligned, so one hardware descriptor each */
 #define CTL_MS      1000
 #define TX_STALL_TICKS 10       /* 5 seconds */
+#define TX_PARTIAL  2           /* transfers in flight before packets are held back to fill one */
 
 typedef struct { USBD_TRANSFER x; u8 *buf; BOOL busy; } RX;
 typedef struct { USBD_TRANSFER x; u8 *buf; unsigned used; } TX;
@@ -46,7 +49,7 @@ typedef struct { u8 in, out; u16 in_max, out_max; } ENDPOINTS;
 /* A device that arrived while the previous one was still being cleaned up. */
 static struct { USBD_DEVICE *dev; ENDPOINTS ep; } g_next;
 
-static volatile LONG g_slow;
+static volatile LONG g_slow, g_refused;
 
 static USBD_DRIVER   g_driver;
 static KDPC          g_dpc;
@@ -66,6 +69,7 @@ static TX g_tx[NTX];
 static u32   g_fill, g_sent, g_done;
 static DWORD g_txlock;
 static u32   g_nrx, g_ntx, g_nerr, g_ndrop;
+static USB_PERF g_perf;
 
 static u16 le16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
 
@@ -161,6 +165,7 @@ static void rx_complete(USBD_TRANSFER *x, NTSTATUS status)
     RX *r = (RX *)x;
     unsigned pos = 0, len;
     const u8 *frame;
+    u32 t = (u32)__mftb();
 
     r->busy = FALSE;
     if (g.gone) return;
@@ -175,13 +180,17 @@ static void rx_complete(USBD_TRANSFER *x, NTSTATUS status)
         nic_receive(frame, len);
     }
     if (g.rx_on) rx_submit(r);
+    t = (u32)__mftb() - t;
+    g_perf.rx_transfers++;
+    g_perf.rx_ticks += t;
+    if (t > g_perf.rx_longest) g_perf.rx_longest = t;
 }
 
 /* ---- transmit ---- */
 
 void usb_send(const u8 *frame, u32 len)
 {
-    BOOL ok = FALSE;
+    BOOL ok = FALSE, kick;
     ULONG irql = KfAcquireSpinLock(&g_txlock);
     if (g.present && !g.gone && g.tx_on && g_fill - g_done < NTX) {
         TX *t = &g_tx[g_fill % NTX];
@@ -195,8 +204,10 @@ void usb_send(const u8 *frame, u32 len)
         }
     }
     if (ok) g_ntx++; else g_ndrop++;
+    /* Otherwise the next completion sends it. */
+    kick = g_sent != g_fill || g_sent - g_done < TX_PARTIAL;
     KfReleaseSpinLock(&g_txlock, irql);
-    usb_request(REQ_TX);
+    if (kick) usb_request(REQ_TX);
 }
 
 static void tx_run(void);
@@ -212,14 +223,14 @@ static void tx_complete(USBD_TRANSFER *x, NTSTATUS status)
     tx_run();
 }
 
-/* Sends full buffers at once, a part-filled one only when nothing is in flight. */
+/* Sends full buffers at once, a part-filled one only when little is in flight. */
 static void tx_run(void)
 {
     for (;;) {
         TX *t = NULL;
         ULONG irql = KfAcquireSpinLock(&g_txlock);
         if (!g.gone && g.tx_on) {
-            if (g_sent == g_fill && g_sent == g_done && g_tx[g_fill % NTX].used) g_fill++;
+            if (g_sent == g_fill && g_sent - g_done < TX_PARTIAL && g_tx[g_fill % NTX].used) g_fill++;
             if (g_sent != g_fill) t = &g_tx[g_sent++ % NTX];
         }
         KfReleaseSpinLock(&g_txlock, irql);
@@ -229,6 +240,7 @@ static void tx_run(void)
         t->x.endpoint = g.ep_out;
         t->x.buffer = t->buf;
         t->x.length = t->used;
+        g_perf.tx_transfers++;
         UsbdQueueAsyncTransfer(g.dev, &t->x);
     }
 }
@@ -361,6 +373,7 @@ static void add(USBD_DEVICE *dev)
         /* At USB 1.1 speed the kernel needs one descriptor per 64 bytes, and transfers of
          * our size would use up its fixed supply. */
         if (speed != USB_SPEED_HIGH) g_slow = 1;
+        else if (in && out) g_refused = 1;
         UsbdAddDeviceComplete(dev, STATUS_UNSUCCESSFUL_);
         return;
     }
@@ -428,11 +441,18 @@ static void remove(USBD_DEVICE *dev)
 }
 
 BOOL usb_too_slow(void) { return InterlockedExchange(&g_slow, 0) != 0; }
+BOOL usb_refused(void)  { return InterlockedExchange(&g_refused, 0) != 0; }
 BOOL usb_present(void) { return g.present; }
 BOOL usb_gone(void)    { return g.gone; }
 BOOL usb_closed(void)  { return g.closed; }
 
 void usb_accept_next(void) { usb_request(REQ_ADOPT); }
+
+void usb_perf(USB_PERF *p)
+{
+    *p = g_perf;
+    memset(&g_perf, 0, sizeof g_perf);          /* losing an update now and then is fine */
+}
 
 void usb_counters(u32 *rx, u32 *tx, u32 *errors, u32 *drops)
 {
@@ -442,10 +462,16 @@ void usb_counters(u32 *rx, u32 *tx, u32 *errors, u32 *drops)
 static void dpc(KDPC *d, void *context, void *a, void *b)
 {
     LONG req = InterlockedExchange(&g_req, 0);
+    __lwsync();     /* see everything written before the request */
     (void)d; (void)context; (void)a; (void)b;
     if (req & REQ_CTL) ctl_submit();            /* must answer even when unplugged */
     if (req & REQ_ADOPT) adopt();
     if (!g.present || g.gone) return;
+    if (req & REQ_RESET) {      /* leads to remove(), then add() again */
+        UsbdResetDevice(g.dev);
+        return;
+    }
+    if (req & REQ_UNREGISTER) nic_unregister();
     if (req & REQ_REGISTER) nic_register();
     if (req & REQ_LINK) nic_announce();
     if (req & REQ_STOP_TX) tx_cancel();

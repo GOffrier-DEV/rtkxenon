@@ -57,6 +57,22 @@ int main(void)
     CHECK(!frame_tx_add(b, sizeof b, &used, src, 1515) && !frame_tx_add(b, sizeof b, &used, src, 0));
     for (n = 0, used = 0; frame_tx_add(b, sizeof b, &used, src, 1514); n++) CHECK(used <= sizeof b);
     CHECK(n == 10);
+    /* exact fit, descriptor over old data, runts, large length */
+    for (i = 0; i < 9; i++) {
+        unsigned char *t = malloc(1522 + i);
+        used = 0; memset(t, 0xEE, 1522 + i);
+        CHECK(frame_tx_add(t, 1522 + i, &used, src, 1514) && used == 1522);
+        CHECK(!t[4] && !t[5] && !t[6] && !t[7]);
+        CHECK(!frame_tx_add(t, 1522 + i, &used, src, 60));
+        free(t);
+        t = malloc(1522); used = 0;
+        CHECK(!frame_tx_add(t, 1521 - i, &used, src, 1514) && used == 0);
+        free(t);
+    }
+    used = 69; CHECK(!frame_tx_add(b, 70, &used, src, 60) && used == 69);
+    end = put_rx(b, 0, 55, 1); pos = 0; CHECK(!frame_rx_next(b, end, &pos, &f, &len));
+    end = put_rx(b, 0, 56, 1); pos = 0; CHECK(frame_rx_next(b, end, &pos, &f, &len) && len == 56);
+    memset(b, 0, sizeof b); b[0] = 64; b[1] = 0x48; pos = 0; CHECK(!frame_rx_next(b, 1000, &pos, &f, &len));
     printf(fails ? "%d FAILED\n" : "frame tests passed\n", fails);
     return fails != 0;
 }

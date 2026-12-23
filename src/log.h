@@ -7,4 +7,5 @@
 void log_dpc(const char *fmt, ...);
 void log_thread(const char *fmt, ...);
 void log_drain(void);
+void log_release(void);     /* worker: allows file access; lines are kept in memory until then */
 #endif

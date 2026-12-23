@@ -21,10 +21,13 @@ void  KfReleaseSpinLock(DWORD *lock, ULONG irql);
 #define REQ_STOP_TX  0x20
 #define REQ_STOP_RX  0x40
 #define REQ_ADOPT    0x80
+#define REQ_UNREGISTER 0x100
+#define REQ_RESET    0x200              /* as if unplugged and plugged in again */
 
 BOOL usb_init(void);                    /* worker, once */
 BOOL usb_present(void);
 BOOL usb_too_slow(void);                /* worker: TRUE once after refusing a USB 1.1 connection */
+BOOL usb_refused(void);                 /* worker: TRUE once after refusing a second adapter */
 BOOL usb_gone(void);                    /* unplugged, cleaning up */
 BOOL usb_closed(void);                  /* unplugged, all transfers finished */
 void usb_accept_next(void);             /* worker, once closed and released by the network side */
@@ -41,6 +44,10 @@ void usb_stop_rx(void);
 BOOL usb_io_failed(void);               /* needs stopping and starting again */
 void usb_tick(void);                    /* about twice a second */
 void usb_send(const u8 *frame, u32 len);        /* any thread; copies, drops when full */
+typedef struct {                        /* since the last call */
+    u32 rx_transfers, rx_ticks, rx_longest, tx_transfers;       /* 50 ticks = 1 us */
+} USB_PERF;
+void usb_perf(USB_PERF *p);
 void usb_counters(u32 *rx, u32 *tx, u32 *errors, u32 *drops);
 
 /* chip.c: worker only */

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* RTL8153 set-up, ported from Linux v6.12 drivers/net/usb/r8152.c.
  * Copyright (c) 2014 Realtek Semiconductor Corp. All rights reserved.
- * Changes for Xbox 360: only chip versions 03 to 06, USB 2.0, no jumbo frames,
+ * Modified in 2026 for Xbox 360: only chip versions 03 to 06, USB 2.0, no jumbo frames,
  * no wake-on-LAN, no VLAN offload, no energy-efficient Ethernet, and no
  * firmware patches. Function names follow the original. */
 #include "driver.h"
@@ -418,7 +418,8 @@ void chip_disable(void)                     /* rtl8153_disable(), rtl_disable() 
     mod32(PLA, PLA_RCR, RCR_ACPT_ALL, 0);
     usb_stop_tx();
     rxdy_gated_en(TRUE);
-    for (i = 0; i < 1000 && usb_regs_ok(); i++) {
+    /* After a transfer error nobody empties the FIFO, and the reset below will. */
+    for (i = 0; i < 1000 && usb_regs_ok() && !usb_io_failed(); i++) {
         if ((read8(PLA, PLA_OOB_CTRL) & FIFO_EMPTY) == FIFO_EMPTY) break;
         Sleep(1);
     }

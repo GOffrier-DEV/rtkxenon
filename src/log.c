@@ -21,6 +21,12 @@ static HANDLE g_file;           /* open only while writing, so the log can be co
 static char g_path[80];
 static LARGE_INTEGER g_pos;
 
+#define MAX_FILE (4 * 1024 * 1024)
+
+static char  g_early[4096];     /* lines from before a file could be opened */
+static DWORD g_nearly;
+static BOOL  g_hold = TRUE;     /* no file access yet: drives are still being mounted */
+
 static BOOL try_open(const char *path, DWORD disposition)
 {
     KSTRING name;
@@ -47,7 +53,10 @@ static void open_file(void)
         "\\Device\\Harddisk0\\Partition1", "\\Device\\Mass0", "\\Device\\Mass1",
     };
     int i, n;
-    if (g_path[0]) { try_open(g_path, 1); return; }             /* 1 = open existing */
+    if (g_path[0]) {
+        if (!try_open(g_path, 1)) { g_path[0] = 0; g_pos.QuadPart = 0; }    /* 1 = open existing */
+        return;
+    }
     for (i = 0; i < 3; i++) {
         for (n = 1; n < 100; n++) {
             _snprintf(g_path, sizeof g_path - 1, "%s\\rtkxenon-%02d.log", drives[i], n);
@@ -68,15 +77,37 @@ static void close_file(void)
 static void put(const char *s, DWORD n)
 {
     KIO_STATUS io;
+    if (g_pos.QuadPart > MAX_FILE) return;
     if (NtWriteFile(g_file, NULL, NULL, NULL, &io, s, n, &g_pos) >= 0) g_pos.QuadPart += n;
+}
+
+static void open_log(void)
+{
+    if (g_hold) return;
+    open_file();
+    if (g_file && g_nearly) { put(g_early, g_nearly); g_nearly = 0; }
 }
 
 static void put_line(const char *s)
 {
+    DWORD n = (DWORD)strlen(s);
     DbgPrint("rtkxenon: %s\n", s);
-    if (!g_file) return;
-    put(s, (DWORD)strlen(s));
+    if (!g_file) {
+        if (g_nearly + n + 2 > sizeof g_early) return;
+        memcpy(g_early + g_nearly, s, n);
+        memcpy(g_early + g_nearly + n, "\r\n", 2);
+        g_nearly += n + 2;
+        return;
+    }
+    put(s, n);
     put("\r\n", 2);
+}
+
+void log_release(void)
+{
+    g_hold = FALSE;
+    open_log();
+    close_file();
 }
 
 void log_dpc(const char *fmt, ...)
@@ -101,7 +132,7 @@ void log_thread(const char *fmt, ...)
     _vsnprintf(s, WIDTH - 1, fmt, ap);
     va_end(ap);
     s[WIDTH - 1] = 0;
-    open_file();
+    open_log();
     put_line(s);
     close_file();
 }
@@ -109,7 +140,7 @@ void log_thread(const char *fmt, ...)
 void log_drain(void)
 {
     if (g_tail == g_head) return;
-    open_file();
+    open_log();
     while (g_tail != g_head) {
         __lwsync();
         {

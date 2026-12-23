@@ -203,6 +203,7 @@ static DWORD WINAPI worker(void *arg)
     WORD build = XboxKrnlVersion.build;
     (void)arg;
     Sleep(5000);                    /* let the drives mount */
+    log_release();
     log_thread("rtkxenon probe, kernel %u", build);
     if (build < 17489 || build > 17559) {
         log_thread("untested kernel, doing nothing");

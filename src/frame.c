@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Based on rx_bottom() and r8152_tx_agg_fill() in Linux drivers/net/usb/r8152.c,
+ * Copyright (c) 2014 Realtek Semiconductor Corp. All rights reserved.
+ * Modified in 2026 for Xbox 360. */
 #include <string.h>
 #include "frame.h"
 

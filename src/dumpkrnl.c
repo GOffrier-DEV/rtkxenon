@@ -40,6 +40,7 @@ static DWORD WINAPI worker(void *arg)
     HANDLE f;
     (void)arg;
     Sleep(20000);
+    log_release();
     log_thread("kernel dump: starting");
     f = create("\\Device\\Harddisk0\\Partition1\\rtkxenon-kernel.bin");
     if (!f) f = create("\\Device\\Mass0\\rtkxenon-kernel.bin");

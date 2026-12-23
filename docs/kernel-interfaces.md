@@ -12,6 +12,8 @@ used here match. Offsets are in bytes, all fields 32-bit unless noted.
   devices without a driver. (`UsbdTitleDriverResetAllUnrecognizedPorts` also exists, but
   goes through every device, including ones in use.)
 - Authentication only starts for devices with an Xbox security interface. Others skip it.
+- `UsbdBootEnumerationDoneEvent` is set once the devices connected at power-on have been set
+  up, at the latest after 15 seconds. The system waits for it, so do not reconnect devices before.
 - Do not call printf-style C library functions in callbacks: they use per-thread data and
   may allocate memory.
 - Callbacks run on hardware thread 2 at DISPATCH_LEVEL, and most `Usbd*` calls require that.
@@ -49,9 +51,9 @@ Service table:
 | 18 | get option (user, id, buffer, &size, &unhandled) |
 | 1C | set option (user, id, buffer, size, &unhandled) |
 | 20 | get link state: 10000 = known, 1 = up, 2 = 100 Mbit, 4 = 10 Mbit, 8 = full duplex, 10 = half duplex, 20 = wireless |
-| 24 | add statistics |
+| 24 | add statistics: 64-bit sent bytes (00) and received bytes per frame type (08), 32-bit sent frames (30) and received frames per type (34) |
 | 28 | exclusive (not called through this table as far as seen) |
-| 2C | no-op in Microsoft's driver |
+| 2C | receive filter changed (user, type mask); a no-op in Microsoft's driver |
 | 30 | prepare for shutdown |
 | 34 | finalize (dev) |
 
