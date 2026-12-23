@@ -56,6 +56,27 @@ frames for about 16 seconds, a minute after the link is up, and logs how fast th
 Not supported: other Realtek chips, jumbo frames, checksum offload, wake-on-LAN,
 energy-efficient Ethernet, Realtek's optional firmware patches.
 
+## Earlier projects
+
+This was not the first USB Ethernet driver for the Xbox 360, or the first for this chip:
+
+- [CUsbEnet](https://github.com/proferabg/CUsbEnet) by proferabg (August 2026) ports the driver
+  Microsoft shipped in early development recoveries, and adds ASIX and Realtek chips. It
+  supports more adapters than this project, including the RTL8153B.
+- [NetUsb360](https://github.com/marcusisdahl/NetUsb360) by marcusisdahl is a faster fork of it.
+- [AnyLink360](https://github.com/Tupapa2712/AnyLink360) by Tupapa2712 includes USB Ethernet
+  support based on them.
+
+rtkxenon was written without knowledge of them and shares no code with them. Load only one of
+these drivers at a time.
+
+## How the Xbox side was worked out
+
+Microsoft does not document the kernel's USB driver and network device interfaces. They were
+worked out by reverse engineering: reading a 17489 debug kernel with its symbols, then
+comparing it with a retail 17559 kernel and `xam.xex`. The function and structure layouts in
+`src/` and `docs/` come from that. No Microsoft code is included.
+
 ## Licence
 
 GPL-2.0-only, see [LICENSE](LICENSE). Contains code from the Linux kernel,
