@@ -20,6 +20,9 @@ used here match. Offsets are in bytes, all fields 32-bit unless noted.
 - The kernel selects the adapter's first configuration.
 - `UsbdOpenEndpoint(dev, type, address, max_packet, interval, &handle)`: type 2 is bulk,
   3 interrupt. High-speed bulk transfers go through EHCI.
+- Keep a transfer within 20480 bytes from the start of a page. The kernel splits longer ones,
+  and in a test receiving stopped for good, without an error, when they could first fill up
+  that far. The exact cause was not confirmed.
 - Any error on a bulk endpoint halts it until `UsbdResetEndpoint(dev, handle, reset_toggle)`.
 - Cancelled transfers complete in the reverse of the order they were cancelled in.
 - A transfer without data must have a NULL buffer.
@@ -74,6 +77,9 @@ Attach info (28 bytes) gives the driver its callbacks:
 | 0C | received (context, frame, length, nic, type) |
 | 10 | transmit done (context, packet context) |
 | 14 | link state changed (context) |
+
+The system flushes in a loop until every packet it sent has been reported as sent, possibly
+with its own lock held. Reporting must therefore never depend on another thread at that point.
 
 Transmit must call the "transmit done" callback in the attach info **and** the one in the
 user object (`user+08` points to the user's own attach info). Received frame types: 1 for our address,

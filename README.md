@@ -11,6 +11,9 @@ Needs a console that runs unsigned code, on kernel 17489 to 17559, with USB 2.0 
 17559: Xbox Live works, at about 200 Mbit/s down. Over FTP, 180 Mbit/s to the console and
 155 from it. The built-in port is limited to 100.
 
+**Known problem:** the console can freeze, possibly when the adapter is plugged in without a
+network cable. Being investigated. Keep the cable in the adapter, or unplug the adapter.
+
 ## Install
 
 1. Build it (see below) and copy `build/rtkxenon.xex` to a USB stick (not NAND, so it is easy to undo).
@@ -56,6 +59,13 @@ frames for about 16 seconds, a minute after the link is up, and logs how fast th
 Not supported: other Realtek chips, jumbo frames, checksum offload, wake-on-LAN,
 energy-efficient Ethernet, Realtek's optional firmware patches.
 
+## Known issues
+
+Original Xbox games may freeze the console with the adapter in use. NetUsb360 found and fixed
+this in its own driver: the emulator hangs when a packet is reported as sent from inside the
+send call, which this driver also does. Not tested here. A first attempt at the same fix made
+a console freeze while starting, so it is not included.
+
 ## Earlier projects
 
 This was not the first USB Ethernet driver for the Xbox 360, or the first for this chip:
@@ -64,6 +74,9 @@ This was not the first USB Ethernet driver for the Xbox 360, or the first for th
   Microsoft shipped in early development recoveries, and adds ASIX and Realtek chips. It
   supports more adapters than this project, including the RTL8153B.
 - [NetUsb360](https://github.com/marcusisdahl/NetUsb360) by marcusisdahl is a faster fork of it.
+  Its ideas of larger receive transfers and delivering packets in batches were tried here too.
+  They brought no measurable gain with this chip, which already reaches about 224 Mbit/s, so
+  they are not used.
 - [AnyLink360](https://github.com/Tupapa2712/AnyLink360) by Tupapa2712 includes USB Ethernet
   support based on them.
 
